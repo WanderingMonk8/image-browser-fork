@@ -64,7 +64,7 @@ test('state persists across backend restarts and is isolated by authenticated ac
   const restarted = await createHarness(true, null, harness.stored)
   await restarted.frontendHandler({ type: 'image_browser_state_get' }, 'bob')
   assert.deepEqual(JSON.parse(JSON.stringify(restarted.sent[0].payload.result)), {
-    version: 1, lastPage: 1, imageFilter: 'all', showWidget: true, references: {},
+    version: 1, lastPage: 1, imageFilter: 'all', showWidget: true, currentChatOnly: false, references: {},
   })
   await restarted.frontendHandler({ type: 'image_browser_state_get' }, 'alice')
   const state = restarted.sent[1].payload.result
@@ -122,7 +122,7 @@ test('failed reads, corrupt JSON, invalid patches and failed writes do not overw
   await harness.frontendHandler({ type: 'image_browser_state_patch', patch: { lastPage: 2 } }, 'alice')
   assert.equal(harness.sent.at(-1).payload.ok, false)
   harness.storageErrors.write = false
-  for (const patch of [{ lastPage: 0 }, { imageFilter: 'bad' }, { protectedIds: [null] }, { showWidget: 'false' }]) {
+  for (const patch of [{ lastPage: 0 }, { imageFilter: 'bad' }, { protectedIds: [null] }, { showWidget: 'false' }, { currentChatOnly: 'true' }]) {
     await harness.frontendHandler({ type: 'image_browser_state_patch', patch }, 'alice')
     assert.equal(harness.sent.at(-1).payload.ok, false)
   }
@@ -138,6 +138,20 @@ test('state access requires a user identity and the Images permission', async ()
   assert.equal(harness.sent.at(-1).payload.code, 'IMAGES_PERMISSION_REQUIRED')
   await harness.frontendHandler({ type: 'image_browser_state_patch', patch: { lastPage: 2 } }, undefined)
   assert.equal(harness.storageCalls.length, 0)
+})
+
+test('current chat only preference persists per account and survives restarts', async () => {
+  const h = await createHarness()
+  await h.frontendHandler({ type: 'image_browser_state_patch', patch: { currentChatOnly: true } }, 'alice')
+  assert.equal(JSON.parse(h.stored.get('alice/state.json')).currentChatOnly, true)
+  const restarted = await createHarness(true, null, h.stored)
+  await restarted.frontendHandler({ type: 'image_browser_state_get' }, 'alice')
+  assert.equal(restarted.sent.at(-1).payload.result.currentChatOnly, true)
+  await restarted.frontendHandler({ type: 'image_browser_state_get' }, 'bob')
+  assert.equal(restarted.sent.at(-1).payload.result.currentChatOnly, false)
+  await restarted.frontendHandler({ type: 'image_browser_state_patch', patch: { currentChatOnly: false } }, 'alice')
+  await restarted.frontendHandler({ type: 'image_browser_state_get' }, 'alice')
+  assert.equal(restarted.sent.at(-1).payload.result.currentChatOnly, false)
 })
 
 test('widget visibility persists per account and survives unrelated state updates', async () => {
@@ -159,6 +173,60 @@ test('UI panels permission changes reach the frontend without affecting Images a
   })
   await h.frontendHandler({ type: 'image_browser_list' }, 'alice')
   assert.equal(h.sent.at(-1).payload.ok, true)
+})
+
+test('current chat only forwards the active chat tag to the host-side list filter', async () => {
+  const harness = await createHarness(true)
+  await harness.frontendHandler({ type: 'image_browser_list', requestId: 'chat-1', limit: 60, offset: 0, currentChatOnly: true, chatId: 'chat-42' }, 'user-1')
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(harness.listCalls[0])),
+    { limit: 60, offset: 0, specificity: 'sm', userId: 'user-1', chatId: 'chat-42' },
+  )
+  assert.equal(harness.sent[0].payload.ok, true)
+  await harness.frontendHandler({ type: 'image_browser_list', requestId: 'chat-2', limit: 60, offset: 0, currentChatOnly: true, chatId: '  chat-42  ' }, 'user-1')
+  assert.equal(harness.listCalls[1].chatId, 'chat-42')
+})
+
+test('current chat only narrows generated and non-generated views to images tagged with the chat', async () => {
+  const allImages = [
+    { id: 'regular-here', original_filename: 'portrait.png', owner_chat_id: 'chat-42' },
+    { id: 'generated-here', original_filename: 'image-gen-first.png', owner_chat_id: 'chat-42' },
+    { id: 'generated-elsewhere', original_filename: 'image-gen-other.png', owner_chat_id: 'chat-elsewhere' },
+    { id: 'untagged', original_filename: 'mystery.png' },
+  ]
+  const harness = await createHarness(true, (options) => ({
+    data: allImages.slice(options.offset, options.offset + options.limit),
+    total: allImages.length,
+  }))
+  await harness.frontendHandler({ type: 'image_browser_list', requestId: 'chat-3', limit: 60, imageFilter: 'generated', currentChatOnly: true, chatId: 'chat-42' }, 'user-1')
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(harness.sent[0].payload.result.data)),
+    [allImages[1]],
+  )
+  assert.equal(harness.sent[0].payload.result.total, 1)
+  await harness.frontendHandler({ type: 'image_browser_list', requestId: 'chat-4', limit: 60, imageFilter: 'non-generated', currentChatOnly: true, chatId: 'chat-42' }, 'user-1')
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(harness.sent[1].payload.result.data)),
+    [allImages[0]],
+  )
+  assert.equal(harness.sent[1].payload.result.total, 1)
+})
+
+test('current chat only refuses to fall back to the whole library when no chat id is usable', async () => {
+  for (const chatId of [undefined, '', '   ', 42, 'x'.repeat(257)]) {
+    const harness = await createHarness(true)
+    await harness.frontendHandler({ type: 'image_browser_list', requestId: 'chat-5', limit: 60, offset: 0, currentChatOnly: true, chatId }, 'user-1')
+    assert.equal(harness.sent.at(-1).payload.ok, false)
+    assert.equal(harness.sent.at(-1).payload.code, 'NO_ACTIVE_CHAT')
+    assert.equal(harness.listCalls.length, 0)
+  }
+})
+
+test('the QuickGen picker ignores the current chat only scope', async () => {
+  const harness = await createHarness(true)
+  await harness.frontendHandler({ type: 'image_browser_list', requestId: 'chat-6', picker: true, query: '', currentChatOnly: true, chatId: 'chat-42' }, 'user-1')
+  assert.equal(harness.listCalls[0].chatId, undefined)
+  assert.equal(harness.sent[0].payload.ok, true)
 })
 
 test('lists small thumbnails for the requesting user', async () => {

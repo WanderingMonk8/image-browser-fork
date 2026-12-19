@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  constrainImageZoom,
   filterImages,
   formatDimensions,
   getPageWindow,
@@ -9,6 +10,7 @@ import {
   isVideoMedia,
   mapWithConcurrency,
   pageNumberToOffset,
+  pinchImageZoom,
   summarizeDeleteResults,
 } from '../src/model.js'
 
@@ -107,4 +109,20 @@ test('bounded worker preserves result order and concurrency', async () => {
   })
   assert.deepEqual(output, [10, 20, 30, 40, 50])
   assert.equal(maxActive, 2)
+})
+
+test('preview zoom clamps scale and pan to the viewport and zooms around points', () => {
+  const bounds = { imageWidth: 400, imageHeight: 200, viewportWidth: 400, viewportHeight: 200 }
+  assert.deepEqual(constrainImageZoom({ scale: 1.5, x: 50, y: -20 }, bounds), { scale: 1.5, x: 50, y: -20 })
+  assert.deepEqual(constrainImageZoom({ scale: 1, x: 50, y: -20 }, bounds), { scale: 1, x: 0, y: 0 })
+  assert.equal(constrainImageZoom({ scale: 99, x: 0, y: 0 }, bounds).scale, 4)
+  assert.deepEqual(constrainImageZoom({ scale: 99, x: 0, y: 0 }, bounds), { scale: 4, x: 0, y: 0 })
+  assert.deepEqual(constrainImageZoom({ scale: 4, x: 9999, y: -9999 }, bounds), { scale: 4, x: 600, y: -300 })
+  const pinched = pinchImageZoom({ scale: 1, x: 0, y: 0 }, 100, 200, { x: 0, y: 0 }, { x: 0, y: 0 }, bounds)
+  assert.equal(pinched.scale, 2)
+  assert.deepEqual(pinched, { scale: 2, x: 0, y: 0 })
+  const zoomedAtPoint = pinchImageZoom({ scale: 1, x: 0, y: 0 }, 1, 2, { x: 100, y: 0 }, { x: 100, y: 0 }, bounds)
+  assert.deepEqual(zoomedAtPoint, { scale: 2, x: -100, y: 0 })
+  assert.equal(pinchImageZoom({ scale: 2, x: 0, y: 0 }, 0, 200, { x: 0, y: 0 }, { x: 0, y: 0 }, bounds).scale, 2)
+  assert.equal(pinchImageZoom({ scale: 2, x: 0, y: 0 }, 100, 10, { x: 0, y: 0 }, { x: 0, y: 0 }, bounds).scale, 1)
 })

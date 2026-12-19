@@ -8,7 +8,7 @@ test('manifest requests images and floating UI permissions and ships both entrie
   assert.equal(manifest.entry_backend, 'dist/backend.js')
   assert.equal(manifest.entry_frontend, 'dist/frontend.js')
   assert.equal(manifest.author, 'CreativityPod')
-  assert.equal(manifest.github, 'https://github.com/CreativityPod/lumiverse-image-browser')
+  assert.equal(manifest.github, 'https://github.com/WanderingMonk8/image-browser-fork')
 })
 
 test('frontend uses safe deletion and never the force-delete API', async () => {

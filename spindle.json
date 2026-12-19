@@ -1,10 +1,10 @@
 {
-  "version": "0.1.9",
+  "version": "0.2.1",
   "name": "Image Browser",
   "identifier": "image_browser",
   "author": "CreativityPod",
-  "github": "https://github.com/CreativityPod/lumiverse-image-browser",
-  "homepage": "https://github.com/CreativityPod/lumiverse-image-browser",
+  "github": "https://github.com/WanderingMonk8/image-browser-fork",
+  "homepage": "https://github.com/WanderingMonk8/image-browser-fork",
   "description": "Browse, preview, select, and safely remove unreferenced Lumiverse image assets.",
   "permissions": [
     "images",

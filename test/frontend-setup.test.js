@@ -9,6 +9,11 @@ class FakeElement {
     this.children = []
     this.className = ''
     this.textContent = ''
+    this.title = ''
+    this.hidden = false
+    this.disabled = false
+    this.checked = false
+    this.type = ''
     this.style = {}
     this.dataset = {}
     this.classList = { add() {} }
@@ -340,7 +345,7 @@ test('picker advertises readiness and rejects requests while management is open'
   assert.equal(h.eventMessages.filter(({ name }) => name === 'image_browser:picker:availability').at(-1).payload.available, false)
 })
 
-function browserHarness(t, { widgets = false, nativeSwitch = false, widgetDenied = false, deferState = false, savedWidget = true } = {}) {
+function browserHarness(t, { widgets = false, nativeSwitch = false, widgetDenied = false, deferState = false, savedWidget = true, activeChat = 'chat-7' } = {}) {
   const originals = Object.fromEntries(['window', 'document', 'fetch'].map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
   const drawer = new FakeElement()
   const requests = []
@@ -349,11 +354,17 @@ function browserHarness(t, { widgets = false, nativeSwitch = false, widgetDenied
     ['bob', { lastPage: 1, imageFilter: 'all', showWidget: true, references: {} }],
   ])
   const harness = { account: 'alice', loadError: false, saveError: false, deleted: false, modal: null, requests, accounts, drawer, widgets: [], deferred: [], widgetDenied, deferState }
+  harness.chats = []
+  harness.attachmentDeletes = []
+  harness.deletedIds = new Set()
+  harness.autoDeleteOnDetach = false
   harness.items = [{ id: 'image-1', original_filename: 'image-gen-test.png', mime_type: 'image/png', url: '/image.png' }]
   harness.deferredLists = []
   harness.fullImages = new Map()
   harness.modals = []
   const pointerTarget = new FakeElement()
+  const activeChatState = { value: activeChat }
+  harness.setActiveChat = (id) => { activeChatState.value = id }
   Object.defineProperties(globalThis, {
     window: { configurable: true, value: {
       setTimeout, clearTimeout, innerHeight: 800,
@@ -364,9 +375,53 @@ function browserHarness(t, { widgets = false, nativeSwitch = false, widgetDenied
     document: { configurable: true, value: {
       createElement: (tag) => new FakeElement(tag), createTextNode: (text) => ({ textContent: text }),
     } },
-    fetch: { configurable: true, value: async (url) => {
-      assert.match(url, /\?unused=true$/)
-      return { ok: true, json: async () => ({ deleted: harness.deleted }) }
+    fetch: { configurable: true, value: async (url, options = {}) => {
+      const method = String(options.method || 'GET').toUpperCase()
+      const requestUrl = new URL(url, 'http://localhost')
+      const path = requestUrl.pathname
+      const imageUnused = path.match(/^\/api\/v1\/images\/([^/]+)$/)
+      if (method === 'DELETE' && imageUnused && requestUrl.searchParams.get('unused') === 'true') {
+        const imageId = decodeURIComponent(imageUnused[1])
+        const referencedByAttachment = harness.chats.some((chat) => (chat.messages || []).some((message) =>
+          (message.extra?.attachments || []).some((attachment) => attachment?.image_id === imageId && attachment?.type !== 'audio')))
+        const deleted = !harness.deletedIds.has(imageId) && (harness.deleted ? !referencedByAttachment : Boolean(harness.deleteWhenUnattached) && !referencedByAttachment)
+        if (deleted) harness.deletedIds.add(imageId)
+        return { ok: true, status: 200, json: async () => ({ success: true, deleted, id: imageId }) }
+      }
+      if (method === 'GET' && path === '/api/v1/chats') {
+        const offset = Number(requestUrl.searchParams.get('offset')) || 0
+        const limit = Number(requestUrl.searchParams.get('limit')) || 50
+        const data = harness.chats.slice(offset, offset + limit).map((chat) => ({ id: chat.id }))
+        return { ok: true, status: 200, json: async () => ({ data, total: harness.chats.length }) }
+      }
+      const messagesMatch = path.match(/^\/api\/v1\/chats\/([^/]+)\/messages$/)
+      if (method === 'GET' && messagesMatch) {
+        const chat = harness.chats.find((entry) => entry.id === decodeURIComponent(messagesMatch[1]))
+        const messages = chat?.messages || []
+        const offset = Number(requestUrl.searchParams.get('offset')) || 0
+        const limit = Number(requestUrl.searchParams.get('limit')) || 50
+        return { ok: true, status: 200, json: async () => ({ data: messages.slice(offset, offset + limit), total: messages.length }) }
+      }
+      const attachmentMatch = path.match(/^\/api\/v1\/chats\/([^/]+)\/messages\/([^/]+)\/attachments\/([^/]+)$/)
+      if (method === 'DELETE' && attachmentMatch) {
+        const chatId = decodeURIComponent(attachmentMatch[1])
+        const messageId = decodeURIComponent(attachmentMatch[2])
+        const imageId = decodeURIComponent(attachmentMatch[3])
+        harness.attachmentDeletes.push({ chatId, messageId, imageId })
+        const chat = harness.chats.find((entry) => entry.id === chatId)
+        const message = chat?.messages.find((entry) => entry.id === messageId)
+        if (message) {
+          const attachments = Array.isArray(message.extra?.attachments) ? message.extra.attachments : []
+          message.extra = { ...(message.extra || {}), attachments: attachments.filter((attachment) => attachment?.image_id !== imageId) }
+        }
+        if (harness.autoDeleteOnDetach) {
+          const stillAttached = harness.chats.some((entry) => (entry.messages || []).some((item) =>
+            (item.extra?.attachments || []).some((attachment) => attachment?.image_id === imageId)))
+          if (!stillAttached) harness.deletedIds.add(imageId)
+        }
+        return { ok: true, status: 200, json: async () => message || {} }
+      }
+      assert.fail(`Unexpected fetch: ${method} ${url}`)
     } },
   })
   let receive
@@ -406,7 +461,11 @@ function browserHarness(t, { widgets = false, nativeSwitch = false, widgetDenied
           return
         }
       }
-      if (payload.type === 'image_browser_get') response.result = harness.fullImages.get(payload.imageId) || harness.items.find((image) => image.id === payload.imageId)
+      if (payload.type === 'image_browser_get') {
+        response.result = harness.deletedIds.has(payload.imageId)
+          ? null
+          : (harness.fullImages.get(payload.imageId) || harness.items.find((image) => image.id === payload.imageId))
+      }
       if (payload.type === 'image_browser_state_patch') {
         if (harness.saveError) response = { ok: false, error: 'Storage write failed' }
         else {
@@ -414,11 +473,18 @@ function browserHarness(t, { widgets = false, nativeSwitch = false, widgetDenied
           if ('lastPage' in patch) state.lastPage = patch.lastPage
           if ('imageFilter' in patch) state.imageFilter = patch.imageFilter
           if ('showWidget' in patch) state.showWidget = patch.showWidget
+          if ('currentChatOnly' in patch) state.currentChatOnly = patch.currentChatOnly
           for (const id of patch.protectedIds || []) state.references[id] = Date.now()
           for (const id of patch.deletedIds || []) delete state.references[id]
         }
       }
       receive({ requestId: payload.requestId, ...response })
+    },
+    state: {
+      get(selector) {
+        if (selector !== 'chat.active') throw new Error(`Unknown selector ${selector}`)
+        return { chatId: activeChatState.value, characterId: 'character-1', avatarImageId: null }
+      },
     },
     ui: {
       ...(widgets ? { createFloatWidget(options) {
@@ -803,4 +869,176 @@ test('opening while a widget save is queued cannot restore the previously saved 
   assert.equal(h.widgets.length, 1)
   assert.equal(h.widgets[0].destroyed, true)
   assert.equal(findElement(h.drawer, (el) => el.type === 'checkbox').checked, false)
+})
+
+test('Current chat only scopes the list request to the active chat and can be toggled back off', async (t) => {
+  const h = browserHarness(t)
+  await h.open()
+  const label = h.find((el) => el.className === 'lib-chat-only')
+  const input = label.children[0]
+  assert.equal(input.type, 'checkbox')
+  assert.equal(input.disabled, false)
+  assert.equal(input.checked, false)
+  input.checked = true
+  input.dispatch('change')
+  await flush()
+  const scoped = h.requests.filter((r) => r.type === 'image_browser_list').at(-1)
+  assert.equal(scoped.currentChatOnly, true)
+  assert.equal(scoped.chatId, 'chat-7')
+  assert.equal(scoped.offset, 0)
+  input.checked = false
+  input.dispatch('change')
+  await flush()
+  const restored = h.requests.filter((r) => r.type === 'image_browser_list').at(-1)
+  assert.equal(restored.currentChatOnly, undefined)
+  assert.equal(restored.chatId, undefined)
+})
+
+test('Current chat only re-requests with the new chat after a chat switch', async (t) => {
+  const h = browserHarness(t)
+  await h.open()
+  const input = h.find((el) => el.className === 'lib-chat-only').children[0]
+  input.checked = true
+  input.dispatch('change')
+  await flush()
+  h.setActiveChat('chat-9')
+  h.emit('CHAT_SWITCHED', { chatId: 'chat-9' })
+  await flush()
+  const switched = h.requests.filter((r) => r.type === 'image_browser_list').at(-1)
+  assert.equal(switched.currentChatOnly, true)
+  assert.equal(switched.chatId, 'chat-9')
+})
+
+test('Current chat only is grayed out when no chat is open', async (t) => {
+  const h = browserHarness(t, { activeChat: null })
+  await h.open()
+  const label = h.find((el) => el.className === 'lib-chat-only')
+  assert.equal(label.dataset.disabled, 'true')
+  assert.equal(label.children[0].disabled, true)
+  assert.match(label.title, /No chat is open/)
+  const statusBefore = h.requests.length
+  assert.equal(h.requests.filter((r) => r.type === 'image_browser_list').at(-1).offset, 120)
+  assert.equal(h.requests.length, statusBefore)
+})
+
+test('Current chat only is not offered in the QuickGen picker', async (t) => {
+  const h = browserHarness(t)
+  await h.pickerOpen()
+  assert.equal(h.find((el) => el.className === 'lib-chat-only'), undefined)
+})
+
+test('Current chat only stays remembered for the account across browser sessions', async (t) => {
+  const h = browserHarness(t)
+  await h.open()
+  let input = h.find((el) => el.className === 'lib-chat-only').children[0]
+  input.checked = true
+  input.dispatch('change')
+  await flush()
+  assert.equal(h.accounts.get('alice').currentChatOnly, true)
+  h.modal.dismiss()
+  await h.open()
+  input = h.find((el) => el.className === 'lib-chat-only').children[0]
+  assert.equal(input.checked, true)
+  const scoped = h.requests.filter((r) => r.type === 'image_browser_list').at(-1)
+  assert.equal(scoped.currentChatOnly, true)
+  assert.equal(scoped.chatId, 'chat-7')
+})
+
+test('Current chat only left on applies automatically when a chat becomes active', async (t) => {
+  const h = browserHarness(t, { activeChat: null })
+  h.accounts.get('alice').currentChatOnly = true
+  await h.open()
+  const input = h.find((el) => el.className === 'lib-chat-only').children[0]
+  assert.equal(input.checked, true)
+  assert.equal(input.disabled, true)
+  const unscoped = h.requests.filter((r) => r.type === 'image_browser_list').at(-1)
+  assert.equal(unscoped.currentChatOnly, undefined)
+  assert.match(h.find((el) => el.className === 'lib-status').textContent, /paused/)
+  h.setActiveChat('chat-7')
+  h.emit('CHAT_SWITCHED', { chatId: 'chat-7' })
+  await flush()
+  const scoped = h.requests.filter((r) => r.type === 'image_browser_list').at(-1)
+  assert.equal(scoped.currentChatOnly, true)
+  assert.equal(scoped.chatId, 'chat-7')
+})
+
+test('deleting an image detaches matching chat message attachments before safe deletion', async (t) => {
+  const h = browserHarness(t)
+  h.chats = [
+    { id: 'chat-a', messages: [
+      { id: 'm1', extra: { attachments: [
+        { type: 'image', image_id: 'image-1' },
+        { type: 'image', image_id: 'other-image' },
+      ] } },
+      { id: 'm2', extra: { attachments: [{ type: 'image', image_id: 'image-1' }] } },
+      { id: 'm3', extra: { attachments: [{ type: 'audio', image_id: 'image-1' }] } },
+    ] },
+    { id: 'chat-b', messages: [
+      { id: 'm4', extra: { attachments: [{ type: 'video', image_id: 'image-1' }] } },
+    ] },
+  ]
+  h.deleted = true
+  await h.open()
+  await h.selectAndDelete()
+  assert.deepEqual(h.attachmentDeletes, [
+    { chatId: 'chat-a', messageId: 'm1', imageId: 'image-1' },
+    { chatId: 'chat-a', messageId: 'm2', imageId: 'image-1' },
+    { chatId: 'chat-b', messageId: 'm4', imageId: 'image-1' },
+  ])
+  assert.equal(h.chats[0].messages[0].extra.attachments.length, 1)
+  assert.equal(h.chats[0].messages[1].extra.attachments.length, 0)
+  assert.equal(h.chats[0].messages[2].extra.attachments.length, 1)
+  assert.equal(h.find((el) => el.className === 'lib-card'), undefined)
+  assert.match(h.find((el) => el.className === 'lib-status').textContent, /3 message attachments removed/)
+})
+
+test('an image deleted by the host when its last attachment is removed still counts as deleted', async (t) => {
+  const h = browserHarness(t)
+  h.chats = [{ id: 'chat-a', messages: [{ id: 'm1', extra: { attachments: [{ type: 'image', image_id: 'image-1' }] } }] }]
+  h.autoDeleteOnDetach = true
+  h.deleted = false
+  await h.open()
+  await h.selectAndDelete()
+  assert.equal(h.attachmentDeletes.length, 1)
+  assert.equal(h.find((el) => el.className === 'lib-card'), undefined)
+  assert.match(h.find((el) => el.className === 'lib-status').textContent, /1 deleted/)
+})
+
+test('preview images expose zoom controls and wheel/double-click zoom, videos do not', async (t) => {
+  const h = browserHarness(t)
+  h.items = [{ id: 'image-1', original_filename: 'image-gen-test.png', mime_type: 'image/png', url: '/image.png' }]
+  await h.open()
+  h.find((el) => el.className === 'lib-preview-button').dispatch('click')
+  await flush()
+  const media = h.find((el) => el.className === 'lib-full-media')
+  assert.equal(media.tagName, 'img')
+  assert.equal(media.dataset.zoomable, 'true')
+  const controls = h.find((el) => el.className === 'lib-preview-zoom')
+  assert.equal(controls.hidden, false)
+  const zoomIn = h.find((el) => el.className === 'lib-preview-zoom-button' && el.textContent === '+')
+  const zoomReset = h.find((el) => el.className === 'lib-preview-zoom-button lib-preview-zoom-reset')
+  const zoomOut = h.find((el) => el.className === 'lib-preview-zoom-button' && el.textContent === '\u2212')
+  assert.equal(zoomOut.disabled, true)
+  zoomIn.dispatch('click')
+  assert.equal(zoomReset.textContent, '150%')
+  assert.equal(zoomOut.disabled, false)
+  assert.match(media.style.transform, /scale\(1\.5\)/)
+  zoomReset.dispatch('click')
+  assert.equal(zoomReset.textContent, '100%')
+  assert.equal(media.style.transform, '')
+  const stage = h.find((el) => el.className === 'lib-preview-stage')
+  const mediaHost = h.find((el) => el.className === 'lib-preview-media')
+  let prevented = 0
+  mediaHost.dispatch('pointerdown', { pointerId: 1, pointerType: 'touch', clientX: 0, clientY: 0, target: media })
+  mediaHost.dispatch('pointerdown', { pointerId: 2, pointerType: 'touch', clientX: 100, clientY: 0, target: media })
+  mediaHost.dispatch('pointermove', { pointerId: 1, pointerType: 'touch', clientX: -100, clientY: 0, target: media })
+  mediaHost.dispatch('pointermove', { pointerId: 2, pointerType: 'touch', clientX: 100, clientY: 0, target: media })
+  assert.equal(zoomReset.textContent, '200%')
+  mediaHost.dispatch('pointerup', { pointerId: 1 })
+  mediaHost.dispatch('pointerup', { pointerId: 2 })
+  zoomReset.dispatch('click')
+  stage.dispatch('wheel', { deltaY: -100, clientX: 0, clientY: 0, preventDefault() { prevented++ } })
+  assert.equal(prevented, 1)
+  assert.match(media.style.transform, /scale\(/)
+  h.modal.dismiss()
 })

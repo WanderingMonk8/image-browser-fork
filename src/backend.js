@@ -9,6 +9,12 @@ function validImageId(id) {
   return typeof id === 'string' && id.length > 0 && id.length <= 256
 }
 
+function normalizeChatId(value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed.length > 0 && trimmed.length <= 256 ? trimmed : null
+}
+
 function normalizeState(value, now = Date.now()) {
   const state = value?.version === 1 ? value : {}
   const references = state.references && typeof state.references === 'object' && !Array.isArray(state.references)
@@ -19,6 +25,7 @@ function normalizeState(value, now = Date.now()) {
     lastPage: Number.isSafeInteger(state.lastPage) && state.lastPage > 0 ? state.lastPage : 1,
     imageFilter: ['all', 'generated', 'non-generated'].includes(state.imageFilter) ? state.imageFilter : 'all',
     showWidget: typeof state.showWidget === 'boolean' ? state.showWidget : true,
+    currentChatOnly: typeof state.currentChatOnly === 'boolean' ? state.currentChatOnly : false,
     references: Object.fromEntries(references
       .filter(([id, time]) => validImageId(id) && Number.isFinite(time) && time >= now - REFERENCE_TTL_MS && time <= now)
       .sort((a, b) => b[1] - a[1])
@@ -52,6 +59,9 @@ async function updateUserState(userId, patch) {
   if ('showWidget' in patch && typeof patch.showWidget !== 'boolean') {
     throw new Error('Invalid widget visibility')
   }
+  if ('currentChatOnly' in patch && typeof patch.currentChatOnly !== 'boolean') {
+    throw new Error('Invalid chat-only preference')
+  }
   for (const key of ['protectedIds', 'deletedIds']) {
     if (key in patch && (!Array.isArray(patch[key]) || !patch[key].every(validImageId))) {
       throw new Error('Invalid image IDs')
@@ -61,6 +71,7 @@ async function updateUserState(userId, patch) {
   if ('lastPage' in patch) state.lastPage = patch.lastPage
   if ('imageFilter' in patch) state.imageFilter = patch.imageFilter
   if ('showWidget' in patch) state.showWidget = patch.showWidget
+  if ('currentChatOnly' in patch) state.currentChatOnly = patch.currentChatOnly
   const references = new Map(Object.entries(state.references))
   const now = Date.now()
   for (const id of patch.protectedIds || []) references.set(id, now)
@@ -115,6 +126,16 @@ async function listClassifiedImages(userId) {
   }
 }
 
+function filterByChat(imagesByType, chatId) {
+  if (!chatId) return imagesByType
+  const matches = (image) => image && image.owner_chat_id === chatId
+  return {
+    all: imagesByType.all.filter(matches),
+    generated: imagesByType.generated.filter(matches),
+    nonGenerated: imagesByType.nonGenerated.filter(matches),
+  }
+}
+
 function hasImagesPermission() {
   return spindle.permissions.has('images')
 }
@@ -149,6 +170,17 @@ spindle.onFrontendMessage(async (payload, userId) => {
     return
   }
 
+  const chatOnly = payload.type === 'image_browser_list' && payload.currentChatOnly === true && payload.picker !== true
+  const chatId = chatOnly ? normalizeChatId(payload.chatId) : null
+  if (chatOnly && !chatId) {
+    respond(userId, requestId, {
+      ok: false,
+      error: 'No chat is open. Open a chat to use "Current chat only".',
+      code: 'NO_ACTIVE_CHAT',
+    })
+    return
+  }
+
   try {
     if (payload.type === 'image_browser_state_get' || payload.type === 'image_browser_state_patch') {
       const result = await withUserState(userId, () => payload.type === 'image_browser_state_get'
@@ -170,14 +202,15 @@ spindle.onFrontendMessage(async (payload, userId) => {
         : null
       const result = imageFilter !== 'all' || payload.picker === true
         ? await listClassifiedImages(userId).then((imagesByType) => {
+            const scopedImages = filterByChat(imagesByType, chatId)
             const selectedImage = selectedImageId
-              ? imagesByType.all.find((image) => image.id === selectedImageId && String(image.mime_type || '').startsWith('image/'))
+              ? scopedImages.all.find((image) => image.id === selectedImageId && String(image.mime_type || '').startsWith('image/'))
               : null
             const resolvedFilter = selectedImageId
               ? selectedImage && !isGeneratedImage(selectedImage) ? 'nonGenerated' : 'generated'
               : imageFilter
             const needle = payload.picker === true && !selectedImageId ? String(payload.query || '').trim().toLowerCase() : ''
-            const images = imagesByType[resolvedFilter].filter((image) => {
+            const images = scopedImages[resolvedFilter].filter((image) => {
               if (payload.picker === true && !String(image.mime_type || '').startsWith('image/')) return false
               return !needle || [image.id, image.original_filename, image.owner_character_id, image.owner_chat_id, image.owner_extension_identifier]
                 .some((value) => typeof value === 'string' && value.toLowerCase().includes(needle))
@@ -196,6 +229,7 @@ spindle.onFrontendMessage(async (payload, userId) => {
             offset,
             specificity: 'sm',
             userId,
+            ...(chatId ? { chatId } : {}),
           })
       respond(userId, requestId, { ok: true, result })
       return

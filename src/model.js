@@ -1,4 +1,31 @@
 export const PAGE_SIZE = 60
+export const MAX_PREVIEW_ZOOM = 4
+
+export function constrainImageZoom(zoom, bounds) {
+  const scale = Math.min(MAX_PREVIEW_ZOOM, Math.max(1, Number(zoom?.scale) || 1))
+  if (scale === 1) return { scale: 1, x: 0, y: 0 }
+  const maxX = Math.max(0, ((Number(bounds?.imageWidth) || 0) * scale - (Number(bounds?.viewportWidth) || 0)) / 2)
+  const maxY = Math.max(0, ((Number(bounds?.imageHeight) || 0) * scale - (Number(bounds?.viewportHeight) || 0)) / 2)
+  return {
+    scale,
+    x: Math.max(-maxX, Math.min(maxX, Number(zoom?.x) || 0)),
+    y: Math.max(-maxY, Math.min(maxY, Number(zoom?.y) || 0)),
+  }
+}
+
+export function pinchImageZoom(startZoom, startDistance, distance, startPoint, point, bounds) {
+  if (!Number.isFinite(startDistance) || startDistance <= 0) return startZoom
+  const baseScale = Math.min(MAX_PREVIEW_ZOOM, Math.max(1, Number(startZoom?.scale) || 1))
+  const scale = Math.min(MAX_PREVIEW_ZOOM, Math.max(1, baseScale * distance / startDistance))
+  const ratio = scale / baseScale
+  const startX = Number(startZoom?.x) || 0
+  const startY = Number(startZoom?.y) || 0
+  return constrainImageZoom({
+    scale,
+    x: (Number(point?.x) || 0) - ((Number(startPoint?.x) || 0) - startX) * ratio,
+    y: (Number(point?.y) || 0) - ((Number(startPoint?.y) || 0) - startY) * ratio,
+  }, bounds)
+}
 
 export function clampPageSize(value) {
   const parsed = Number.isFinite(Number(value)) ? Math.trunc(Number(value)) : PAGE_SIZE
