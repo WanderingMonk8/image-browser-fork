@@ -11,6 +11,7 @@ import {
   mapWithConcurrency,
   pageNumberToOffset,
   pinchImageZoom,
+  stripInlineImageReferences,
   summarizeDeleteResults,
 } from '../src/model.js'
 
@@ -125,4 +126,17 @@ test('preview zoom clamps scale and pan to the viewport and zooms around points'
   assert.deepEqual(zoomedAtPoint, { scale: 2, x: -100, y: 0 })
   assert.equal(pinchImageZoom({ scale: 2, x: 0, y: 0 }, 0, 200, { x: 0, y: 0 }, { x: 0, y: 0 }, bounds).scale, 2)
   assert.equal(pinchImageZoom({ scale: 2, x: 0, y: 0 }, 100, 10, { x: 0, y: 0 }, { x: 0, y: 0 }, bounds).scale, 1)
+})
+
+test('strips inline image and video references without touching other content', () => {
+  const imageId = '11111111-2222-3333-4444-555555555555'
+  const html = `<img src="/api/v1/images/${imageId}" alt="QuickGen image" />`
+  assert.equal(stripInlineImageReferences(html, [imageId]), '')
+  assert.equal(stripInlineImageReferences(`Hello\n\n${html}`, [imageId]), 'Hello')
+  assert.equal(stripInlineImageReferences(`${html}\n\n${html}`, [imageId]), '')
+  assert.equal(stripInlineImageReferences(`<video src="/api/v1/images/${imageId}" controls></video>`, [imageId]), '')
+  assert.equal(stripInlineImageReferences(`![art](/api/v1/images/${imageId})`, [imageId]), '')
+  assert.equal(stripInlineImageReferences('Keep <img src="/api/v1/images/other" />', [imageId]), 'Keep <img src="/api/v1/images/other" />')
+  assert.equal(stripInlineImageReferences(`Mention ${imageId} in prose`, [imageId]), `Mention ${imageId} in prose`)
+  assert.equal(stripInlineImageReferences(`<img src="https://example.test/api/v1/images/${imageId}?size=lg" />`, [imageId]), '')
 })

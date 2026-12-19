@@ -1,6 +1,6 @@
 # Lumiverse Image Browser
 
-**Current version:** 0.2.1
+**Current version:** 0.2.2
 
 > **Private fork.** This copy of the unmaintained upstream repository carries local fixes and is installed manually with a local import.
 
@@ -26,12 +26,12 @@ Browse, preview, select, and safely remove unreferenced images stored by Lumiver
 - Multi-selection across loaded pages in the normal management view
 - **Current chat only** checkbox in the management view limits the browser to images tagged with the active chat (`owner_chat_id`). The preference is remembered per account. The checkbox is grayed out when no chat is open; the filter pauses and shows all images until a chat becomes active, then re-scopes automatically when you switch chats. Images are only listed for a chat if the host stored a `chatId` ownership tag at upload time (generated images only carry it when the generator passes it)
 - Safe bulk cleanup through Lumiverse's existing `unused=true` deletion path
-- **Message attachment cleanup**: deleting an image also detaches it from every chat message that has it as an attachment (image or video), so images used in chats are actually removed from those messages and from storage instead of remaining visible
+- **Message attachment and inline reference cleanup**: deleting an image also removes every chat message reference to it — attachments (`extra.attachments`, image or video) plus inline `<img>`/`<video>`/Markdown image references in message content and swipes (including QuickGen-inserted images), so images used in chats are actually removed from those messages and from storage instead of remaining visible
 - Images still referenced elsewhere (for example a character avatar/gallery or wallpaper) remain stored and are marked as protected after a cleanup attempt
 
 ## Safety boundary
 
-The extension requests the privileged `images` permission for image access and `ui_panels` for the optional floating widget. It never calls the force-delete Spindle methods. Before deleting, it scans the signed-in user's chats and messages for attachments that reference a selected image and removes each matching attachment through Lumiverse's own `DELETE /api/v1/chats/:chatId/messages/:messageId/attachments/:imageId` endpoint. A cleanup request is then sent separately for each selected asset, and Lumiverse's own `deleteImageIfUnreferenced()` check decides whether the original, thumbnails, and database row may be removed. Removing the last attachment can delete an otherwise-unreferenced image directly; the extension verifies the image is gone before counting it as deleted.
+The extension requests the privileged `images` permission for image access and `ui_panels` for the optional floating widget. It never calls the force-delete Spindle methods. Before deleting, it scans the signed-in user's chats and messages for attachments and inline image/video content referencing a selected image. Matching attachments are removed through Lumiverse's own `DELETE /api/v1/chats/:chatId/messages/:messageId/attachments/:imageId` endpoint, and messages whose `swipes` contain inline references are updated through `PUT /api/v1/chats/:chatId/messages/:messageId` with only those image/video tags stripped (both endpoints emit `MESSAGE_EDITED` so open chats refresh). A cleanup request is then sent separately for each selected asset, and Lumiverse's own `deleteImageIfUnreferenced()` check decides whether the original, thumbnails, and database row may be removed. Removing the last reference can delete an otherwise-unreferenced image directly; the extension verifies the image is gone before counting it as deleted.
 
 Reference status is not currently exposed as a non-destructive Spindle query. Images therefore begin with unknown status; an image that Lumiverse refuses to delete is marked **Referenced** and that observation is cached for the signed-in account for up to 90 days (at most 2,000 records). The badge tooltip explains that the cached status may have changed and the image can be checked again.
 
@@ -70,10 +70,11 @@ npm run check
 - Accurate reference badges cannot be displayed before a safe deletion attempt with the current public Spindle API.
 - In the normal management view, search filters the currently loaded page; use the page controls to browse the rest of the collection. In the QuickGen picker, search covers the full library of still images.
 - The extension uses Lumiverse's authenticated image URLs and must run inside the signed-in Lumiverse application.
-- Message attachment cleanup scans the signed-in user's chats and their messages through the host's authenticated REST endpoints. Images referenced only inside message text (for example raw Markdown/HTML `img` tags) are not edited; those remain protected.
+- Message reference cleanup scans the signed-in user's chats and their messages through the host's authenticated REST endpoints. Supported inline references are HTML `<img>`/`<video>` tags and Markdown images; an image id mentioned only as plain prose text is left alone and the image stays protected.
 
 ## Version history
 
+- **0.2.2** — Deleting images now also strips inline `<img>`/`<video>`/Markdown image references from chat message content and swipes (fixing images inserted by QuickGen and similar tools), in addition to detaching `extra.attachments` references.
 - **0.2.1** — Added preview zoom (pinch-to-zoom on touch devices, mouse-wheel zoom and drag-pan on desktop, double-click, and zoom buttons). Deleting images now detaches their chat message attachments first so message-attached images are actually removed from messages and storage.
 - **0.2.0** — Private fork. Added a "Current chat only" filter checkbox to the management view, remembered per account and grayed out when no chat is open; it pauses while no chat is active and applies automatically when one is.
 - **0.1.9** — Added a single-image picker for QuickGen, with library-wide search, generated and non-generated filters, previews, and cancellation.

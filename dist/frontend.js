@@ -28,6 +28,43 @@ function pinchImageZoom(startZoom, startDistance, distance, startPoint, point, b
   }, bounds)
 }
 
+/**
+ * Removes inline image/video references to the supplied image ids from message
+ * text (HTML img/video tags and Markdown images). Returns the trimmed text, or
+ * the original string when nothing matched.
+ */
+function stripInlineImageReferences(text, imageIds) {
+  if (typeof text !== 'string' || text.length === 0) return text
+  const ids = (Array.isArray(imageIds) ? imageIds : [imageIds])
+    .filter((id) => typeof id === 'string' && id.length > 0)
+  if (ids.length === 0) return text
+  const escaped = ids.map((id) => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  const idPattern = new RegExp(escaped.join('|'), 'i')
+  let changed = false
+  let out = text.replace(/<img\b[^>]*>/gi, (tag) => {
+    if (!idPattern.test(tag)) return tag
+    changed = true
+    return ''
+  })
+  out = out.replace(/<video\b[^>]*>[\s\S]*?<\/video>/gi, (block) => {
+    if (!idPattern.test(block)) return block
+    changed = true
+    return ''
+  })
+  out = out.replace(/<video\b[^>]*\/>/gi, (tag) => {
+    if (!idPattern.test(tag)) return tag
+    changed = true
+    return ''
+  })
+  out = out.replace(/!\[[^\]]*\]\(([^)]*)\)/g, (match, target) => {
+    if (!idPattern.test(target)) return match
+    changed = true
+    return ''
+  })
+  if (!changed) return text
+  return out.replace(/\n{3,}/g, '\n\n').trim()
+}
+
 function clampPageSize(value) {
   const parsed = Number.isFinite(Number(value)) ? Math.trunc(Number(value)) : PAGE_SIZE
   return Math.max(1, Math.min(200, parsed))
@@ -357,10 +394,11 @@ async function safeDeleteImage(imageId) {
   return body.deleted === true
 }
 
-// Message attachments own images outside the gallery's own reference check, so a
-// "safe" delete leaves them in the chat bubble. Find every attachment that
-// points at the image and detach it through the host's attachment endpoint,
-// which also emits the MESSAGE_EDITED update so open chats drop the image.
+// Message attachments and inline message content own images outside the
+// gallery's own reference check, so a "safe" delete leaves them in the chat
+// bubble. Find every attachment or inline image/video reference that points at
+// a selected image and remove it through the host's own message endpoints,
+// which also emit MESSAGE_EDITED so open chats drop the image.
 const ATTACHMENT_SCAN_PAGE_SIZE = 100
 
 function messageAttachmentsOf(message) {
@@ -372,6 +410,10 @@ function isImageAttachment(attachment, imageId) {
   return attachment && typeof attachment === 'object'
     && attachment.image_id === imageId
     && (attachment.type === undefined || attachment.type === 'image' || attachment.type === 'video')
+}
+
+function contentMatchesImage(text, imageId) {
+  return typeof text === 'string' && stripInlineImageReferences(text, [imageId]) !== text
 }
 
 async function listAllChats() {
@@ -402,7 +444,7 @@ async function listChatMessages(chatId) {
   const messages = []
   const seen = new Set()
   for (let offset = 0; ;) {
-    const response = await fetch(`/api/v1/chats/${encodeURIComponent(chatId)}/messages?limit=${ATTACHMENT_SCAN_PAGE_SIZE}&offset=${offset}`, {
+    const response = await fetch(`/api/v1/chats/${encodeURIComponent(chatId)}/messages?full=true&limit=${ATTACHMENT_SCAN_PAGE_SIZE}&offset=${offset}`, {
       credentials: 'same-origin',
       headers: { Accept: 'application/json' },
     })
@@ -422,21 +464,37 @@ async function listChatMessages(chatId) {
   return messages
 }
 
-async function findImageAttachments(imageIds) {
+function messageSwipes(message) {
+  if (Array.isArray(message?.swipes) && message.swipes.length > 0) {
+    return message.swipes.map((swipe) => typeof swipe === 'string' ? swipe : '')
+  }
+  return [typeof message?.content === 'string' ? message.content : '']
+}
+
+async function findImageReferences(imageIds) {
   const wanted = new Set(imageIds)
-  const matches = []
+  const attachmentRefs = []
+  const messageRefs = []
   const chats = await listAllChats()
   for (const chat of chats) {
     const messages = await listChatMessages(chat.id)
     for (const message of messages) {
       for (const attachment of messageAttachmentsOf(message)) {
         if (wanted.has(attachment?.image_id) && isImageAttachment(attachment, attachment.image_id)) {
-          matches.push({ chatId: chat.id, messageId: message.id, imageId: attachment.image_id })
+          attachmentRefs.push({ chatId: chat.id, messageId: message.id, imageId: attachment.image_id })
         }
+      }
+      const swipes = messageSwipes(message)
+      const inlineIds = new Set([...wanted].filter((imageId) => swipes.some((text) => contentMatchesImage(text, imageId))))
+      for (const imageId of wanted) {
+        if (stripMessageExtraReferences(message.extra, [imageId]).changed) inlineIds.add(imageId)
+      }
+      if (inlineIds.size > 0) {
+        messageRefs.push({ chatId: chat.id, messageId: message.id, imageIds: [...inlineIds], swipes, extra: message.extra })
       }
     }
   }
-  return matches
+  return { attachmentRefs, messageRefs }
 }
 
 async function detachImageAttachment(chatId, messageId, imageId) {
@@ -449,6 +507,95 @@ async function detachImageAttachment(chatId, messageId, imageId) {
     const body = await response.json().catch(() => ({}))
     throw new Error(body.error || `Could not remove message attachment (status ${response.status})`)
   }
+}
+
+async function updateChatMessage(chatId, messageId, patch) {
+  const response = await fetch(`/api/v1/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}`, {
+    method: 'PUT',
+    credentials: 'same-origin',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  })
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}))
+    throw new Error(body.error || `Could not update chat message (status ${response.status})`)
+  }
+}
+
+function stripMessageReferences(ref) {
+  const sanitized = ref.swipes.map((text) => stripInlineImageReferences(text, ref.imageIds))
+  const swipesChanged = sanitized.some((text, index) => text !== ref.swipes[index])
+  const extraResult = stripMessageExtraReferences(ref.extra, ref.imageIds)
+  if (!swipesChanged && !extraResult.changed) {
+    return { changed: false, swipesChanged: false, extraChanged: false, sanitized, extra: ref.extra, removedIds: [] }
+  }
+  const removedIds = ref.imageIds.filter((imageId) => {
+    const hadSwipes = ref.swipes.some((text) => text.includes(imageId))
+    const hasSwipes = sanitized.some((text) => text.includes(imageId))
+    const hadExtra = stripMessageExtraReferences(ref.extra, [imageId]).changed
+    const hasExtra = stripMessageExtraReferences(extraResult.extra, [imageId]).changed
+    return (hadSwipes && !hasSwipes) || (hadExtra && !hasExtra)
+  })
+  return {
+    changed: true,
+    swipesChanged,
+    extraChanged: extraResult.changed,
+    sanitized,
+    extra: extraResult.extra,
+    removedIds,
+  }
+}
+
+function escapeReferencePattern(imageIds) {
+  const ids = (Array.isArray(imageIds) ? imageIds : [imageIds]).filter((id) => typeof id === 'string' && id.length > 0)
+  return ids.length ? new RegExp(ids.map((id) => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'i') : null
+}
+
+function scrubExtraValue(value, idPattern) {
+  if (typeof value === 'string') {
+    return idPattern.test(value) ? { value: undefined, changed: true } : { value, changed: false }
+  }
+  if (Array.isArray(value)) {
+    let changed = false
+    const out = value.map((entry) => {
+      const result = scrubExtraValue(entry, idPattern)
+      if (result.changed) changed = true
+      return result.value === undefined ? null : result.value
+    })
+    return { value: changed ? out : value, changed }
+  }
+  if (value && typeof value === 'object') {
+    let changed = false
+    const out = {}
+    for (const [key, entry] of Object.entries(value)) {
+      const result = scrubExtraValue(entry, idPattern)
+      if (result.changed || result.value === undefined) changed = true
+      if (result.value !== undefined) out[key] = result.value
+    }
+    return { value: changed ? out : value, changed }
+  }
+  return { value, changed: false }
+}
+
+// Removes image id references from message extra metadata (for example
+// QuickGen's `spindle_metadata.quickGen.imageId`) while leaving the attachments
+// array intact; attachments are removed through the host attachment endpoint.
+function stripMessageExtraReferences(extra, imageIds) {
+  if (!extra || typeof extra !== 'object' || Array.isArray(extra)) return { extra, changed: false }
+  const idPattern = escapeReferencePattern(imageIds)
+  if (!idPattern) return { extra, changed: false }
+  let changed = false
+  const out = {}
+  for (const [key, value] of Object.entries(extra)) {
+    if (key === 'attachments') {
+      out[key] = value
+      continue
+    }
+    const result = scrubExtraValue(value, idPattern)
+    if (result.changed || result.value === undefined) changed = true
+    if (result.value !== undefined) out[key] = result.value
+  }
+  return { extra: changed ? out : extra, changed }
 }
 
 export function setup(ctx) {
@@ -1256,7 +1403,7 @@ export function setup(ctx) {
       : 'Lumiverse can check again in case the references have since been removed. '
     const { confirmed } = await ctx.ui.showConfirm({
       title,
-      message: `${knownProtectionWarning}${deletionWarning}Any images attached to chat messages will also be removed from those messages. Images still referenced elsewhere stay stored and are labeled Referenced afterward. Deletion cannot be undone.`,
+      message: `${knownProtectionWarning}${deletionWarning}Any image or video references to chat messages (attachments or inline images) will also be removed from those messages. Images still referenced elsewhere stay stored and are labeled Referenced afterward. Deletion cannot be undone.`,
       variant: knownProtectedCount > 0 ? 'warning' : 'danger',
       confirmLabel: uncheckedCount === 0 ? 'Check again' : 'Delete images',
     })
@@ -1268,54 +1415,88 @@ export function setup(ctx) {
     renderBrowser()
 
     // Try the host's safe delete first. Only images it retains can still be
-    // attached to chat messages, so scan messages just for those and detach
-    // the matching attachments before asking the host to delete again.
+    // referenced by chat messages, so scan messages just for those and remove
+    // the matching attachment or inline image/video references before asking
+    // the host to delete again.
     const initialResults = await mapWithConcurrency(ids, 3, async (id) => {
       try {
         const deleted = await safeDeleteImage(id)
-        return deleted ? { id, status: 'deleted', attachmentCount: 0 } : { id, status: 'retained' }
+        return deleted ? { id, status: 'deleted', referenceCount: 0 } : { id, status: 'retained' }
       } catch (error) {
         return { id, status: 'failed', error: error instanceof Error ? error.message : String(error) }
       }
     })
     const retainedIds = initialResults.filter((result) => result.status === 'retained').map((result) => result.id)
-    let attachmentsByImage = new Map()
+    let references = { attachmentRefs: [], messageRefs: [] }
     if (retainedIds.length > 0) {
       try {
-        const matches = await findImageAttachments(retainedIds)
-        for (const match of matches) {
-          if (!attachmentsByImage.has(match.imageId)) attachmentsByImage.set(match.imageId, [])
-          attachmentsByImage.get(match.imageId).push(match)
-        }
+        references = await findImageReferences(retainedIds)
       } catch {
         // Chat/message lookup unavailable; keep the original safe-delete result.
-        attachmentsByImage = new Map()
+        references = { attachmentRefs: [], messageRefs: [] }
       }
+    }
+    const referenceCounts = new Map()
+    const referenceErrors = new Map()
+    const bumpReference = (imageId, amount = 1) => {
+      referenceCounts.set(imageId, (referenceCounts.get(imageId) || 0) + amount)
+    }
+    const recordReferenceError = (imageIds, error) => {
+      const message = error instanceof Error ? error.message : String(error)
+      for (const imageId of imageIds) {
+        if (!referenceErrors.has(imageId)) referenceErrors.set(imageId, message)
+      }
+    }
+    // Inline content and metadata are updated once per message so several
+    // selected images in the same message are stripped together instead of
+    // overwriting each other.
+    if (references.messageRefs.length > 0) {
+      await mapWithConcurrency(references.messageRefs, 3, async (ref) => {
+        try {
+          const { changed, swipesChanged, extraChanged, sanitized, extra, removedIds } = stripMessageReferences(ref)
+          if (!changed) return
+          const patch = {}
+          if (swipesChanged) patch.swipes = sanitized
+          if (extraChanged) patch.extra = extra
+          await updateChatMessage(ref.chatId, ref.messageId, patch)
+          for (const imageId of removedIds) bumpReference(imageId)
+        } catch (error) {
+          recordReferenceError(ref.imageIds, error)
+        }
+      })
+    }
+    if (references.attachmentRefs.length > 0) {
+      await mapWithConcurrency(references.attachmentRefs, 3, async (ref) => {
+        try {
+          await detachImageAttachment(ref.chatId, ref.messageId, ref.imageId)
+          bumpReference(ref.imageId)
+        } catch (error) {
+          recordReferenceError([ref.imageId], error)
+        }
+      })
     }
     const results = await mapWithConcurrency(initialResults, 3, async (result) => {
       if (result.status !== 'retained') return result
-      const attachments = attachmentsByImage.get(result.id) || []
-      if (attachments.length === 0) return { id: result.id, status: 'protected', attachmentCount: 0 }
-      try {
-        for (const match of attachments) {
-          await detachImageAttachment(match.chatId, match.messageId, match.imageId)
-        }
-        let exists = true
-        // Removing the last attachment can delete the now-unreferenced image.
+      const referenceCount = referenceCounts.get(result.id) || 0
+      const referenceError = referenceErrors.get(result.id)
+      let exists = true
+      if (referenceCount > 0) {
+        // Removing the last reference can delete the now-unreferenced image.
         try {
           const response = await rpc('image_browser_get', { imageId: result.id })
           exists = Boolean(response.result)
         } catch {
           exists = false
         }
-        if (!exists) return { id: result.id, status: 'deleted', attachmentCount: attachments.length }
-        const deleted = await safeDeleteImage(result.id)
-        return deleted
-          ? { id: result.id, status: 'deleted', attachmentCount: attachments.length }
-          : { id: result.id, status: 'protected', attachmentCount: attachments.length }
-      } catch (error) {
-        return { id: result.id, status: 'failed', error: error instanceof Error ? error.message : String(error) }
+        if (!exists) return { id: result.id, status: 'deleted', referenceCount }
+        try {
+          if (await safeDeleteImage(result.id)) return { id: result.id, status: 'deleted', referenceCount }
+        } catch (error) {
+          return { id: result.id, status: 'failed', error: error instanceof Error ? error.message : String(error) }
+        }
       }
+      if (referenceError) return { id: result.id, status: 'failed', error: referenceError }
+      return { id: result.id, status: 'protected', referenceCount }
     })
 
     const summary = summarizeDeleteResults(results)
@@ -1330,11 +1511,11 @@ export function setup(ctx) {
     const confirmedAt = Date.now()
     for (const id of protectedIds) browserState.protectedImages.set(id, confirmedAt)
     browserState.deleting = false
-    const attachmentTotal = results.reduce((sum, result) => sum + (result.attachmentCount || 0), 0)
+    const referenceTotal = results.reduce((sum, result) => sum + (result.referenceCount || 0), 0)
     browserState.status = [
       `${summary.deleted} deleted`,
-      attachmentTotal
-        ? `${attachmentTotal} message attachment${attachmentTotal === 1 ? '' : 's'} removed`
+      referenceTotal
+        ? `${referenceTotal} chat message reference${referenceTotal === 1 ? '' : 's'} removed`
         : null,
       summary.protected
         ? `${summary.protected} kept because ${summary.protected === 1 ? 'it is' : 'they are'} referenced (still shown)`

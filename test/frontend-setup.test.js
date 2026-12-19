@@ -356,6 +356,7 @@ function browserHarness(t, { widgets = false, nativeSwitch = false, widgetDenied
   const harness = { account: 'alice', loadError: false, saveError: false, deleted: false, modal: null, requests, accounts, drawer, widgets: [], deferred: [], widgetDenied, deferState }
   harness.chats = []
   harness.attachmentDeletes = []
+  harness.messageUpdates = []
   harness.deletedIds = new Set()
   harness.autoDeleteOnDetach = false
   harness.items = [{ id: 'image-1', original_filename: 'image-gen-test.png', mime_type: 'image/png', url: '/image.png' }]
@@ -382,9 +383,11 @@ function browserHarness(t, { widgets = false, nativeSwitch = false, widgetDenied
       const imageUnused = path.match(/^\/api\/v1\/images\/([^/]+)$/)
       if (method === 'DELETE' && imageUnused && requestUrl.searchParams.get('unused') === 'true') {
         const imageId = decodeURIComponent(imageUnused[1])
-        const referencedByAttachment = harness.chats.some((chat) => (chat.messages || []).some((message) =>
-          (message.extra?.attachments || []).some((attachment) => attachment?.image_id === imageId && attachment?.type !== 'audio')))
-        const deleted = !harness.deletedIds.has(imageId) && (harness.deleted ? !referencedByAttachment : Boolean(harness.deleteWhenUnattached) && !referencedByAttachment)
+        const referencesImage = (message) =>
+          (Array.isArray(message.swipes) && message.swipes.length > 0 ? message.swipes : [message.content || '']).some((text) => typeof text === 'string' && text.includes(imageId))
+          || JSON.stringify(message.extra || {}).includes(imageId)
+        const referencedByMessage = harness.chats.some((chat) => (chat.messages || []).some(referencesImage))
+        const deleted = !harness.deletedIds.has(imageId) && (harness.deleted ? !referencedByMessage : Boolean(harness.deleteWhenUnattached) && !referencedByMessage)
         if (deleted) harness.deletedIds.add(imageId)
         return { ok: true, status: 200, json: async () => ({ success: true, deleted, id: imageId }) }
       }
@@ -402,6 +405,25 @@ function browserHarness(t, { widgets = false, nativeSwitch = false, widgetDenied
         const limit = Number(requestUrl.searchParams.get('limit')) || 50
         return { ok: true, status: 200, json: async () => ({ data: messages.slice(offset, offset + limit), total: messages.length }) }
       }
+      const messageMatch = path.match(/^\/api\/v1\/chats\/([^/]+)\/messages\/([^/]+)$/)
+      if (method === 'PUT' && messageMatch) {
+        const chatId = decodeURIComponent(messageMatch[1])
+        const messageId = decodeURIComponent(messageMatch[2])
+        const payload = JSON.parse(options.body || '{}')
+        harness.messageUpdates.push({ chatId, messageId, ...payload })
+        const chat = harness.chats.find((entry) => entry.id === chatId)
+        const message = chat?.messages.find((entry) => entry.id === messageId)
+        if (message) {
+          if (Array.isArray(payload.swipes)) {
+            message.swipes = payload.swipes
+            const active = Number.isInteger(message.swipe_id) ? message.swipe_id : 0
+            message.content = payload.swipes[active] ?? payload.swipes[0] ?? ''
+          }
+          if (typeof payload.content === 'string') message.content = payload.content
+          if (payload.extra !== undefined) message.extra = payload.extra
+        }
+        return { ok: true, status: 200, json: async () => message || {} }
+      }
       const attachmentMatch = path.match(/^\/api\/v1\/chats\/([^/]+)\/messages\/([^/]+)\/attachments\/([^/]+)$/)
       if (method === 'DELETE' && attachmentMatch) {
         const chatId = decodeURIComponent(attachmentMatch[1])
@@ -415,9 +437,10 @@ function browserHarness(t, { widgets = false, nativeSwitch = false, widgetDenied
           message.extra = { ...(message.extra || {}), attachments: attachments.filter((attachment) => attachment?.image_id !== imageId) }
         }
         if (harness.autoDeleteOnDetach) {
-          const stillAttached = harness.chats.some((entry) => (entry.messages || []).some((item) =>
-            (item.extra?.attachments || []).some((attachment) => attachment?.image_id === imageId)))
-          if (!stillAttached) harness.deletedIds.add(imageId)
+          const stillReferenced = harness.chats.some((entry) => (entry.messages || []).some((item) =>
+            (Array.isArray(item.swipes) && item.swipes.length > 0 ? item.swipes : [item.content || '']).some((text) => typeof text === 'string' && text.includes(imageId))
+            || JSON.stringify(item.extra || {}).includes(imageId)))
+          if (!stillReferenced) harness.deletedIds.add(imageId)
         }
         return { ok: true, status: 200, json: async () => message || {} }
       }
@@ -971,7 +994,7 @@ test('deleting an image detaches matching chat message attachments before safe d
         { type: 'image', image_id: 'other-image' },
       ] } },
       { id: 'm2', extra: { attachments: [{ type: 'image', image_id: 'image-1' }] } },
-      { id: 'm3', extra: { attachments: [{ type: 'audio', image_id: 'image-1' }] } },
+      { id: 'm3', extra: { attachments: [{ type: 'audio', image_id: 'audio-1' }] } },
     ] },
     { id: 'chat-b', messages: [
       { id: 'm4', extra: { attachments: [{ type: 'video', image_id: 'image-1' }] } },
@@ -989,7 +1012,7 @@ test('deleting an image detaches matching chat message attachments before safe d
   assert.equal(h.chats[0].messages[1].extra.attachments.length, 0)
   assert.equal(h.chats[0].messages[2].extra.attachments.length, 1)
   assert.equal(h.find((el) => el.className === 'lib-card'), undefined)
-  assert.match(h.find((el) => el.className === 'lib-status').textContent, /3 message attachments removed/)
+  assert.match(h.find((el) => el.className === 'lib-status').textContent, /3 chat message references removed/)
 })
 
 test('an image deleted by the host when its last attachment is removed still counts as deleted', async (t) => {
@@ -1002,6 +1025,45 @@ test('an image deleted by the host when its last attachment is removed still cou
   assert.equal(h.attachmentDeletes.length, 1)
   assert.equal(h.find((el) => el.className === 'lib-card'), undefined)
   assert.match(h.find((el) => el.className === 'lib-status').textContent, /1 deleted/)
+})
+
+test('deleting an image embedded inline in chat message content strips the HTML reference and deletes it', async (t) => {
+  const h = browserHarness(t)
+  const html = '<img src="/api/v1/images/image-1" alt="QuickGen image" />'
+  const quickGenExtra = { spindle_role: 'assistant', spindle_metadata: { quickGen: { jobId: 'job-1', imageId: 'image-1', mediaType: 'image' } } }
+  h.chats = [{ id: 'chat-a', messages: [
+    { id: 'm1', swipe_id: 0, content: html, swipes: [html], extra: structuredClone(quickGenExtra) },
+    { id: 'm2', swipe_id: 0, content: `Hello\n\n${html}`, swipes: [`Hello\n\n${html}`], extra: structuredClone(quickGenExtra) },
+    { id: 'm3', swipe_id: 0, content: 'Keep this <img src="/api/v1/images/other-image" />', swipes: ['Keep this <img src="/api/v1/images/other-image" />'], extra: {} },
+  ] }]
+  h.deleted = true
+  await h.open()
+  await h.selectAndDelete()
+  assert.equal(h.messageUpdates.length, 2)
+  assert.ok(h.messageUpdates.every((update) => update.chatId === 'chat-a'))
+  assert.ok(h.messageUpdates.every((update) => update.swipes.every((swipe) => !swipe.includes('image-1'))))
+  assert.ok(h.messageUpdates.every((update) => !JSON.stringify(update.extra).includes('image-1')))
+  assert.equal(h.chats[0].messages[0].content, '')
+  assert.equal(h.chats[0].messages[1].content, 'Hello')
+  assert.equal(h.chats[0].messages[0].extra.spindle_metadata.quickGen.jobId, 'job-1')
+  assert.match(h.chats[0].messages[2].content, /other-image/)
+  assert.equal(h.find((el) => el.className === 'lib-card'), undefined)
+  assert.match(h.find((el) => el.className === 'lib-status').textContent, /2 chat message references removed/)
+})
+
+test('inline references in non-active swipes are stripped together with the active swipe', async (t) => {
+  const h = browserHarness(t)
+  const html = '<img src="/api/v1/images/image-1" alt="QuickGen image" />'
+  h.chats = [{ id: 'chat-a', messages: [
+    { id: 'm1', swipe_id: 1, content: 'Second swipe', swipes: [`First ${html}`, 'Second swipe'], extra: {} },
+  ] }]
+  h.deleted = true
+  await h.open()
+  await h.selectAndDelete()
+  assert.equal(h.messageUpdates.length, 1)
+  assert.deepEqual(h.messageUpdates[0].swipes, ['First', 'Second swipe'])
+  assert.equal(h.chats[0].messages[0].content, 'Second swipe')
+  assert.equal(h.find((el) => el.className === 'lib-card'), undefined)
 })
 
 test('preview images expose zoom controls and wheel/double-click zoom, videos do not', async (t) => {

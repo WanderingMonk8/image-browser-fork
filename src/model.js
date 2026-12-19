@@ -27,6 +27,43 @@ export function pinchImageZoom(startZoom, startDistance, distance, startPoint, p
   }, bounds)
 }
 
+/**
+ * Removes inline image/video references to the supplied image ids from message
+ * text (HTML img/video tags and Markdown images). Returns the trimmed text, or
+ * the original string when nothing matched.
+ */
+export function stripInlineImageReferences(text, imageIds) {
+  if (typeof text !== 'string' || text.length === 0) return text
+  const ids = (Array.isArray(imageIds) ? imageIds : [imageIds])
+    .filter((id) => typeof id === 'string' && id.length > 0)
+  if (ids.length === 0) return text
+  const escaped = ids.map((id) => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  const idPattern = new RegExp(escaped.join('|'), 'i')
+  let changed = false
+  let out = text.replace(/<img\b[^>]*>/gi, (tag) => {
+    if (!idPattern.test(tag)) return tag
+    changed = true
+    return ''
+  })
+  out = out.replace(/<video\b[^>]*>[\s\S]*?<\/video>/gi, (block) => {
+    if (!idPattern.test(block)) return block
+    changed = true
+    return ''
+  })
+  out = out.replace(/<video\b[^>]*\/>/gi, (tag) => {
+    if (!idPattern.test(tag)) return tag
+    changed = true
+    return ''
+  })
+  out = out.replace(/!\[[^\]]*\]\(([^)]*)\)/g, (match, target) => {
+    if (!idPattern.test(target)) return match
+    changed = true
+    return ''
+  })
+  if (!changed) return text
+  return out.replace(/\n{3,}/g, '\n\n').trim()
+}
+
 export function clampPageSize(value) {
   const parsed = Number.isFinite(Number(value)) ? Math.trunc(Number(value)) : PAGE_SIZE
   return Math.max(1, Math.min(200, parsed))
