@@ -1,6 +1,6 @@
 # Lumiverse Image Browser
 
-**Current version:** 0.2.2
+**Current version:** 0.2.3
 
 > **Private fork.** This copy of the unmaintained upstream repository carries local fixes and is installed manually with a local import.
 
@@ -74,6 +74,7 @@ npm run check
 
 ## Version history
 
+- **0.2.3** — Made message reference cleanup much faster: scans the active chat and the image's owner chat first using the light message projection, only falls back to other chats when the image is still retained, and only fetches full swipe payloads for chats that actually contain multi-swipe messages.
 - **0.2.2** — Deleting images now also strips inline `<img>`/`<video>`/Markdown image references from chat message content and swipes (fixing images inserted by QuickGen and similar tools), in addition to detaching `extra.attachments` references.
 - **0.2.1** — Added preview zoom (pinch-to-zoom on touch devices, mouse-wheel zoom and drag-pan on desktop, double-click, and zoom buttons). Deleting images now detaches their chat message attachments first so message-attached images are actually removed from messages and storage.
 - **0.2.0** — Private fork. Added a "Current chat only" filter checkbox to the management view, remembered per account and grayed out when no chat is open; it pauses while no chat is active and applies automatically when one is.

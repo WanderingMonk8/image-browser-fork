@@ -357,6 +357,7 @@ function browserHarness(t, { widgets = false, nativeSwitch = false, widgetDenied
   harness.chats = []
   harness.attachmentDeletes = []
   harness.messageUpdates = []
+  harness.messageListRequests = []
   harness.deletedIds = new Set()
   harness.autoDeleteOnDetach = false
   harness.items = [{ id: 'image-1', original_filename: 'image-gen-test.png', mime_type: 'image/png', url: '/image.png' }]
@@ -399,6 +400,7 @@ function browserHarness(t, { widgets = false, nativeSwitch = false, widgetDenied
       }
       const messagesMatch = path.match(/^\/api\/v1\/chats\/([^/]+)\/messages$/)
       if (method === 'GET' && messagesMatch) {
+        harness.messageListRequests.push(url)
         const chat = harness.chats.find((entry) => entry.id === decodeURIComponent(messagesMatch[1]))
         const messages = chat?.messages || []
         const offset = Number(requestUrl.searchParams.get('offset')) || 0
@@ -419,7 +421,13 @@ function browserHarness(t, { widgets = false, nativeSwitch = false, widgetDenied
             const active = Number.isInteger(message.swipe_id) ? message.swipe_id : 0
             message.content = payload.swipes[active] ?? payload.swipes[0] ?? ''
           }
-          if (typeof payload.content === 'string') message.content = payload.content
+          if (typeof payload.content === 'string') {
+            message.content = payload.content
+            if (Array.isArray(message.swipes) && message.swipes.length > 0) {
+              const active = Number.isInteger(message.swipe_id) ? message.swipe_id : 0
+              message.swipes[active] = payload.content
+            }
+          }
           if (payload.extra !== undefined) message.extra = payload.extra
         }
         return { ok: true, status: 200, json: async () => message || {} }
@@ -1041,7 +1049,7 @@ test('deleting an image embedded inline in chat message content strips the HTML 
   await h.selectAndDelete()
   assert.equal(h.messageUpdates.length, 2)
   assert.ok(h.messageUpdates.every((update) => update.chatId === 'chat-a'))
-  assert.ok(h.messageUpdates.every((update) => update.swipes.every((swipe) => !swipe.includes('image-1'))))
+  assert.ok(h.messageUpdates.every((update) => (update.swipes || [update.content || '']).every((text) => !text.includes('image-1'))))
   assert.ok(h.messageUpdates.every((update) => !JSON.stringify(update.extra).includes('image-1')))
   assert.equal(h.chats[0].messages[0].content, '')
   assert.equal(h.chats[0].messages[1].content, 'Hello')
@@ -1064,6 +1072,22 @@ test('inline references in non-active swipes are stripped together with the acti
   assert.deepEqual(h.messageUpdates[0].swipes, ['First', 'Second swipe'])
   assert.equal(h.chats[0].messages[0].content, 'Second swipe')
   assert.equal(h.find((el) => el.className === 'lib-card'), undefined)
+})
+
+test('deleting an image scans its owner chat first and skips unrelated chats when the delete succeeds', async (t) => {
+  const h = browserHarness(t)
+  const html = '<img src="/api/v1/images/image-1" alt="QuickGen image" />'
+  h.items = [{ id: 'image-1', original_filename: 'image-gen-test.png', mime_type: 'image/png', url: '/image.png', owner_chat_id: 'chat-a' }]
+  h.chats = [
+    { id: 'chat-a', messages: [{ id: 'm1', swipe_id: 0, content: html, swipes: [html], extra: {} }] },
+    { id: 'chat-z', messages: [{ id: 'm9', swipe_id: 0, content: 'unrelated', swipes: ['unrelated'], extra: {} }] },
+  ]
+  h.deleted = true
+  await h.open()
+  await h.selectAndDelete()
+  assert.equal(h.find((el) => el.className === 'lib-card'), undefined)
+  assert.ok(h.messageListRequests.some((url) => url.includes('/chats/chat-a/messages')))
+  assert.equal(h.messageListRequests.some((url) => url.includes('/chats/chat-z/messages')), false)
 })
 
 test('preview images expose zoom controls and wheel/double-click zoom, videos do not', async (t) => {

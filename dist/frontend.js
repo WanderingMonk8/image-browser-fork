@@ -440,11 +440,11 @@ async function listAllChats() {
   return chats
 }
 
-async function listChatMessages(chatId) {
+async function listChatMessages(chatId, full = false) {
   const messages = []
   const seen = new Set()
   for (let offset = 0; ;) {
-    const response = await fetch(`/api/v1/chats/${encodeURIComponent(chatId)}/messages?full=true&limit=${ATTACHMENT_SCAN_PAGE_SIZE}&offset=${offset}`, {
+    const response = await fetch(`/api/v1/chats/${encodeURIComponent(chatId)}/messages?${full ? 'full=true&' : ''}limit=${ATTACHMENT_SCAN_PAGE_SIZE}&offset=${offset}`, {
       credentials: 'same-origin',
       headers: { Accept: 'application/json' },
     })
@@ -471,30 +471,57 @@ function messageSwipes(message) {
   return [typeof message?.content === 'string' ? message.content : '']
 }
 
-async function findImageReferences(imageIds) {
+// `full: false` scans the light message projection (active swipe only), which
+// is much smaller; the full pass is reserved for catching references in
+// non-active swipe slots.
+async function findImageReferences(imageIds, chatIds, { full = false } = {}) {
   const wanted = new Set(imageIds)
   const attachmentRefs = []
   const messageRefs = []
-  const chats = await listAllChats()
-  for (const chat of chats) {
-    const messages = await listChatMessages(chat.id)
+  const multiSwipeChatIds = new Set()
+  await mapWithConcurrency(chatIds, 4, async (chatId) => {
+    let messages
+    try {
+      messages = await listChatMessages(chatId, full)
+    } catch {
+      return
+    }
     for (const message of messages) {
       for (const attachment of messageAttachmentsOf(message)) {
         if (wanted.has(attachment?.image_id) && isImageAttachment(attachment, attachment.image_id)) {
-          attachmentRefs.push({ chatId: chat.id, messageId: message.id, imageId: attachment.image_id })
+          attachmentRefs.push({ chatId, messageId: message.id, imageId: attachment.image_id })
         }
       }
-      const swipes = messageSwipes(message)
-      const inlineIds = new Set([...wanted].filter((imageId) => swipes.some((text) => contentMatchesImage(text, imageId))))
+      const inlineIds = new Set()
+      if (full) {
+        const swipes = messageSwipes(message)
+        for (const imageId of wanted) {
+          if (swipes.some((text) => contentMatchesImage(text, imageId))) inlineIds.add(imageId)
+        }
+      } else {
+        if (Array.isArray(message.swipes) && message.swipes.length > 1) multiSwipeChatIds.add(chatId)
+        const content = typeof message.content === 'string' ? message.content : ''
+        for (const imageId of wanted) {
+          if (contentMatchesImage(content, imageId)) inlineIds.add(imageId)
+        }
+      }
       for (const imageId of wanted) {
         if (stripMessageExtraReferences(message.extra, [imageId]).changed) inlineIds.add(imageId)
       }
       if (inlineIds.size > 0) {
-        messageRefs.push({ chatId: chat.id, messageId: message.id, imageIds: [...inlineIds], swipes, extra: message.extra })
+        messageRefs.push({
+          chatId,
+          messageId: message.id,
+          imageIds: [...inlineIds],
+          ...(full
+            ? { swipes: messageSwipes(message) }
+            : { content: typeof message.content === 'string' ? message.content : '' }),
+          extra: message.extra,
+        })
       }
     }
-  }
-  return { attachmentRefs, messageRefs }
+  })
+  return { attachmentRefs, messageRefs, multiSwipeChatIds: [...multiSwipeChatIds] }
 }
 
 async function detachImageAttachment(chatId, messageId, imageId) {
@@ -523,27 +550,38 @@ async function updateChatMessage(chatId, messageId, patch) {
 }
 
 function stripMessageReferences(ref) {
-  const sanitized = ref.swipes.map((text) => stripInlineImageReferences(text, ref.imageIds))
-  const swipesChanged = sanitized.some((text, index) => text !== ref.swipes[index])
   const extraResult = stripMessageExtraReferences(ref.extra, ref.imageIds)
-  if (!swipesChanged && !extraResult.changed) {
-    return { changed: false, swipesChanged: false, extraChanged: false, sanitized, extra: ref.extra, removedIds: [] }
+  if (Array.isArray(ref.swipes)) {
+    const sanitized = ref.swipes.map((text) => stripInlineImageReferences(text, ref.imageIds))
+    const swipesChanged = sanitized.some((text, index) => text !== ref.swipes[index])
+    if (!swipesChanged && !extraResult.changed) return { changed: false, patch: {}, removedIds: [] }
+    const removedIds = ref.imageIds.filter((imageId) => {
+      const hadSwipes = ref.swipes.some((text) => text.includes(imageId))
+      const hasSwipes = sanitized.some((text) => text.includes(imageId))
+      const hadExtra = stripMessageExtraReferences(ref.extra, [imageId]).changed
+      const hasExtra = stripMessageExtraReferences(extraResult.extra, [imageId]).changed
+      return (hadSwipes && !hasSwipes) || (hadExtra && !hasExtra)
+    })
+    const patch = {}
+    if (swipesChanged) patch.swipes = sanitized
+    if (extraResult.changed) patch.extra = extraResult.extra
+    return { changed: true, patch, removedIds }
   }
+  const content = typeof ref.content === 'string' ? ref.content : ''
+  const sanitizedContent = stripInlineImageReferences(content, ref.imageIds)
+  const contentChanged = sanitizedContent !== content
+  if (!contentChanged && !extraResult.changed) return { changed: false, patch: {}, removedIds: [] }
   const removedIds = ref.imageIds.filter((imageId) => {
-    const hadSwipes = ref.swipes.some((text) => text.includes(imageId))
-    const hasSwipes = sanitized.some((text) => text.includes(imageId))
+    const hadContent = content.includes(imageId)
+    const hasContent = sanitizedContent.includes(imageId)
     const hadExtra = stripMessageExtraReferences(ref.extra, [imageId]).changed
     const hasExtra = stripMessageExtraReferences(extraResult.extra, [imageId]).changed
-    return (hadSwipes && !hasSwipes) || (hadExtra && !hasExtra)
+    return (hadContent && !hasContent) || (hadExtra && !hasExtra)
   })
-  return {
-    changed: true,
-    swipesChanged,
-    extraChanged: extraResult.changed,
-    sanitized,
-    extra: extraResult.extra,
-    removedIds,
-  }
+  const patch = {}
+  if (contentChanged) patch.content = sanitizedContent
+  if (extraResult.changed) patch.extra = extraResult.extra
+  return { changed: true, patch, removedIds }
 }
 
 function escapeReferencePattern(imageIds) {
@@ -944,6 +982,11 @@ export function setup(ctx) {
 
       if (state.imageFilter !== imageFilter || (picker && state.query !== query)) return
       state.items = Array.isArray(result.data) ? result.data : []
+      for (const image of state.items) {
+        if (image?.id && typeof image.owner_chat_id === 'string' && image.owner_chat_id) {
+          state.imageChatIds.set(image.id, image.owner_chat_id)
+        }
+      }
       if (picker) state.items = state.items.filter((image) => String(image.mime_type || '').startsWith('image/'))
       if (restoringSelection) {
         state.imageFilter = result.imageFilter === 'non-generated' ? 'non-generated' : 'generated'
@@ -1022,6 +1065,7 @@ export function setup(ctx) {
       selected: new Set(),
       protectedImages: new Map(),
       mediaDimensions: new Map(),
+      imageChatIds: new Map(),
       query: '',
       imageFilter: picker ? 'generated' : 'all',
       currentChatOnly: false,
@@ -1427,15 +1471,6 @@ export function setup(ctx) {
       }
     })
     const retainedIds = initialResults.filter((result) => result.status === 'retained').map((result) => result.id)
-    let references = { attachmentRefs: [], messageRefs: [] }
-    if (retainedIds.length > 0) {
-      try {
-        references = await findImageReferences(retainedIds)
-      } catch {
-        // Chat/message lookup unavailable; keep the original safe-delete result.
-        references = { attachmentRefs: [], messageRefs: [] }
-      }
-    }
     const referenceCounts = new Map()
     const referenceErrors = new Map()
     const bumpReference = (imageId, amount = 1) => {
@@ -1447,57 +1482,112 @@ export function setup(ctx) {
         if (!referenceErrors.has(imageId)) referenceErrors.set(imageId, message)
       }
     }
-    // Inline content and metadata are updated once per message so several
-    // selected images in the same message are stripped together instead of
-    // overwriting each other.
-    if (references.messageRefs.length > 0) {
-      await mapWithConcurrency(references.messageRefs, 3, async (ref) => {
-        try {
-          const { changed, swipesChanged, extraChanged, sanitized, extra, removedIds } = stripMessageReferences(ref)
-          if (!changed) return
-          const patch = {}
-          if (swipesChanged) patch.swipes = sanitized
-          if (extraChanged) patch.extra = extra
-          await updateChatMessage(ref.chatId, ref.messageId, patch)
-          for (const imageId of removedIds) bumpReference(imageId)
-        } catch (error) {
-          recordReferenceError(ref.imageIds, error)
-        }
-      })
-    }
-    if (references.attachmentRefs.length > 0) {
-      await mapWithConcurrency(references.attachmentRefs, 3, async (ref) => {
-        try {
-          await detachImageAttachment(ref.chatId, ref.messageId, ref.imageId)
-          bumpReference(ref.imageId)
-        } catch (error) {
-          recordReferenceError([ref.imageId], error)
-        }
-      })
-    }
-    const results = await mapWithConcurrency(initialResults, 3, async (result) => {
-      if (result.status !== 'retained') return result
-      const referenceCount = referenceCounts.get(result.id) || 0
-      const referenceError = referenceErrors.get(result.id)
-      let exists = true
-      if (referenceCount > 0) {
-        // Removing the last reference can delete the now-unreferenced image.
-        try {
-          const response = await rpc('image_browser_get', { imageId: result.id })
-          exists = Boolean(response.result)
-        } catch {
-          exists = false
-        }
-        if (!exists) return { id: result.id, status: 'deleted', referenceCount }
-        try {
-          if (await safeDeleteImage(result.id)) return { id: result.id, status: 'deleted', referenceCount }
-        } catch (error) {
-          return { id: result.id, status: 'failed', error: error instanceof Error ? error.message : String(error) }
-        }
+    const cleanReferences = async (references) => {
+      // Inline content and metadata are updated once per message so several
+      // selected images in the same message are stripped together instead of
+      // overwriting each other.
+      if (references.messageRefs.length > 0) {
+        await mapWithConcurrency(references.messageRefs, 3, async (ref) => {
+          try {
+            const { changed, patch, removedIds } = stripMessageReferences(ref)
+            if (!changed) return
+            await updateChatMessage(ref.chatId, ref.messageId, patch)
+            for (const imageId of removedIds) bumpReference(imageId)
+          } catch (error) {
+            recordReferenceError(ref.imageIds, error)
+          }
+        })
       }
-      if (referenceError) return { id: result.id, status: 'failed', error: referenceError }
-      return { id: result.id, status: 'protected', referenceCount }
-    })
+      if (references.attachmentRefs.length > 0) {
+        await mapWithConcurrency(references.attachmentRefs, 3, async (ref) => {
+          try {
+            await detachImageAttachment(ref.chatId, ref.messageId, ref.imageId)
+            bumpReference(ref.imageId)
+          } catch (error) {
+            recordReferenceError([ref.imageId], error)
+          }
+        })
+      }
+    }
+    const resultsById = new Map(initialResults.map((result) => [result.id, result]))
+    const pendingIds = new Set(retainedIds)
+    const scanReferences = async (chatIds, { full }) => {
+      if (chatIds.length === 0 || pendingIds.size === 0) return []
+      let references
+      try {
+        references = await findImageReferences([...pendingIds], chatIds, { full })
+      } catch {
+        return []
+      }
+      await cleanReferences(references)
+      return references.multiSwipeChatIds || []
+    }
+    const finalizePending = async () => {
+      if (pendingIds.size === 0) return
+      const outcomes = await mapWithConcurrency([...pendingIds], 3, async (id) => {
+        const referenceCount = referenceCounts.get(id) || 0
+        const referenceError = referenceErrors.get(id)
+        let exists = true
+        if (referenceCount > 0) {
+          // Removing the last reference can delete the now-unreferenced image.
+          try {
+            const response = await rpc('image_browser_get', { imageId: id })
+            exists = Boolean(response.result)
+          } catch {
+            exists = false
+          }
+          if (!exists) return { id, status: 'deleted', referenceCount }
+          try {
+            if (await safeDeleteImage(id)) return { id, status: 'deleted', referenceCount }
+          } catch (error) {
+            return { id, status: 'failed', error: error instanceof Error ? error.message : String(error) }
+          }
+        }
+        if (referenceError) return { id, status: 'failed', error: referenceError }
+        return { id, status: 'protected', referenceCount }
+      })
+      for (const outcome of outcomes) {
+        resultsById.set(outcome.id, outcome)
+        if (outcome.status !== 'protected') pendingIds.delete(outcome.id)
+      }
+    }
+
+    if (pendingIds.size > 0) {
+      // Stage 1: scan the active chat and any chat that owns a selected image
+      // with the light message projection (active swipe only).
+      const candidateChatIds = new Set()
+      const activeChatId = getActiveChatId(ctx)
+      if (activeChatId) candidateChatIds.add(activeChatId)
+      for (const id of pendingIds) {
+        const ownerChatId = state.imageChatIds?.get(id)
+        if (ownerChatId) candidateChatIds.add(ownerChatId)
+      }
+      const scannedChats = new Set(candidateChatIds)
+      const multiSwipeChatIds = new Set()
+      for (const chatId of await scanReferences([...candidateChatIds], { full: false })) multiSwipeChatIds.add(chatId)
+      await finalizePending()
+
+      // Stage 2: remaining chats, still light projection and parallelized.
+      if (pendingIds.size > 0) {
+        const remainingChatIds = []
+        try {
+          const chats = await listAllChats()
+          for (const chat of chats) {
+            if (typeof chat?.id === 'string' && chat.id && !scannedChats.has(chat.id)) remainingChatIds.push(chat.id)
+          }
+        } catch { /* chat lookup unavailable; leave images protected */ }
+        for (const chatId of await scanReferences(remainingChatIds, { full: false })) multiSwipeChatIds.add(chatId)
+        await finalizePending()
+      }
+
+      // Stage 3: only chats with multi-swipe messages need full payloads to
+      // catch references in non-active swipe slots.
+      if (pendingIds.size > 0 && multiSwipeChatIds.size > 0) {
+        await scanReferences([...multiSwipeChatIds], { full: true })
+        await finalizePending()
+      }
+    }
+    const results = ids.map((id) => resultsById.get(id))
 
     const summary = summarizeDeleteResults(results)
     const deletedIds = new Set(results.filter((result) => result.status === 'deleted').map((result) => result.id))
